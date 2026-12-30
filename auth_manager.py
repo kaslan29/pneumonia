@@ -174,6 +174,10 @@ def require_login(logo_b64: str = ""):
     return st.session_state["sb_user"]
 
 def render_user_toolbar(user) -> None:
+    st.markdown(
+        '<style>div[data-testid="stToolbar"]{display:none!important;}</style>',
+        unsafe_allow_html=True,
+    )
     supabase = get_authed_supabase()
     is_admin = user.email in st.secrets.get("ADMIN_EMAILS", [])
 
