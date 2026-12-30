@@ -23,6 +23,9 @@ from sklearn.pipeline import Pipeline  # noqa: E402
 from sklearn.preprocessing import StandardScaler  # noqa: E402
 from config import BASE_DIR, IMG_SIZE, MODELS_DIR # config.py'deki BASE_DIR üzerinden \sunum\logo.png dosyasını okur
 
+from auth_manager import render_user_toolbar, require_login
+
+
 THRESHOLD = 0.50  # İkili sınıflandırma için doğal ve sabit karar sınırı
 
 @st.cache_resource
@@ -367,9 +370,13 @@ def main() -> None:
         layout="wide",
         initial_sidebar_state="collapsed",
     )
-    inject_custom_css()
+    
 
     logo_b64 = load_banner_logo_b64()
+    current_user = require_login(logo_b64)
+
+    inject_custom_css()
+    render_user_toolbar(current_user)
 
     logo_html = (
         f'<img src="data:image/png;base64,{logo_b64}" alt="Logo" '
