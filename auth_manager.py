@@ -1,13 +1,17 @@
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
-from supabase import Client, create_client
+from supabase import Client, ClientOptions, create_client
 
 TR_TZ = timezone(timedelta(hours=3))
 
 def get_authed_supabase() -> Client:
     """Aktif kullanıcı oturumu varsa access_token ile yetkilendirilmiş Supabase istemcisi döndürür."""
-    client = create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+    client = create_client(
+        st.secrets["SUPABASE_URL"],
+        st.secrets["SUPABASE_KEY"],
+        options=ClientOptions(flow_type="pkce"),
+    )
     access_token = st.session_state.get("sb_access_token")
     refresh_token = st.session_state.get("sb_refresh_token")
     if access_token and refresh_token:
@@ -72,6 +76,15 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
         "provider": "google",
         "options": {"redirect_to": st.secrets["APP_URL"]},
     })
+    try:
+        storage = supabase.auth._storage
+        verifier_key = f"{supabase.auth._storage_key}-code-verifier"
+        verifier = storage.get_item(verifier_key)
+        if verifier:
+            st.session_state["pkce_code_verifier"] = verifier
+    except Exception:
+        pass
+
     st.link_button(
         "🔵 Google Hesabı ile Devam Et (Giriş Yap / Kayıt Ol)",
         oauth_res.url,
@@ -126,14 +139,16 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
                             st.success("Kayıt oluşturuldu! E-postanıza gelen onay bağlantısına tıkladıktan sonra giriş yapabilirsiniz.")
                     except Exception as err:
                         st.error(f"Kayıt sırasında hata oluştu: {err}")
-
 def require_login(logo_b64: str = ""):
     """Oturum kontrolü yapar; giriş yoksa giriş sayfasını açar, varsa kullanıcı nesnesini döndürür."""
     supabase = get_authed_supabase()
 
     if "code" in st.query_params:
         try:
-            res = supabase.auth.exchange_code_for_session({"auth_code": st.query_params["code"]})
+            params = {"auth_code": st.query_params["code"]}
+            if st.session_state.get("pkce_code_verifier"):
+                params["code_verifier"] = st.session_state["pkce_code_verifier"]
+            res = supabase.auth.exchange_code_for_session(params)
             st.session_state["sb_user"] = res.user
             if res.session:
                 st.session_state["sb_access_token"] = res.session.access_token
@@ -195,7 +210,7 @@ def render_user_toolbar(user) -> None:
                 logs = supabase.table("login_logs").select("*").order("login_at", desc=True).limit(500).execute()
                 df_logs = pd.DataFrame(logs.data)
                 if df_logs.empty:
-                    st.info("Henüz kaydedilmiş giriş logu bulunmuyor. Çıkış yapıp tekrar giriş yaparak test edebilirsiniz.")
+                    st.info("Henüz kaydedilmiş giriş logu bulunmuyor.")
                 else:
                     df_logs["login_at"] = pd.to_datetime(df_logs["login_at"]).dt.tz_convert("Europe/Istanbul").dt.strftime("%d.%m.%Y %H:%M:%S")
                     df_view = df_logs[["email", "full_name", "provider", "login_at"]].rename(columns={
