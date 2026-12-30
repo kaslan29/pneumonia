@@ -1,6 +1,9 @@
 import base64
 import io
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Any, cast
 import pandas as pd
 import qrcode
 import streamlit as st
@@ -9,7 +12,7 @@ from supabase import Client, ClientOptions, create_client
 TR_TZ = timezone(timedelta(hours=3))
 
 @st.cache_resource
-def get_verifier_store() -> dict:
+def get_verifier_store() -> dict[str, str]:
     return {}
 
 @st.cache_data
@@ -20,7 +23,6 @@ def generate_qr_b64(target_url: str) -> str:
     img = qr.make_image(fill_color="#0F172A", back_color="#FFFFFF").get_image()
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 def get_authed_supabase() -> Client:
@@ -38,18 +40,19 @@ def get_authed_supabase() -> Client:
             pass
     return client
 
-def log_user_login(supabase: Client, user) -> None:
+def log_user_login(supabase: Client, user: Any, provider_override: str | None = None) -> None:
     if st.session_state.get("logged_this_session"):
         return
-    meta = user.user_metadata or {}
-    app_meta = user.app_metadata or {}
-    full_name = meta.get("full_name") or meta.get("name") or user.email.split("@")[0]
-    provider = app_meta.get("provider", "email")
+    meta: dict[str, Any] = user.user_metadata or {}
+    app_meta: dict[str, Any] = user.app_metadata or {}
+    email_str = str(user.email or "")
+    full_name = str(meta.get("full_name") or meta.get("name") or email_str.split("@")[0])
+    provider = str(provider_override or app_meta.get("provider", "email"))
 
     try:
         supabase.table("login_logs").insert({
-            "user_id": user.id,
-            "email": user.email,
+            "user_id": str(user.id),
+            "email": email_str,
             "full_name": full_name,
             "provider": provider,
             "login_at": datetime.now(TR_TZ).isoformat(),
@@ -57,7 +60,100 @@ def log_user_login(supabase: Client, user) -> None:
         st.session_state["logged_this_session"] = True
     except Exception as err:
         st.session_state["last_log_error"] = str(err)
-def render_login_page(supabase: Client, logo_b64: str = "") -> None:
+def render_mobile_qr_approve(supabase: Client, qr_code_id: str) -> None:
+    st.markdown("### 📱 Web Oturumu QR Onayı")
+    row = supabase.table("qr_sessions").select("*").eq("session_code", qr_code_id).execute()
+    rows = cast(list[dict[str, Any]], row.data or [])
+    if not rows:
+        st.error("Geçersiz veya süresi dolmuş QR kodu. Bilgisayardan 'Kodu Yenile'ye basın.")
+        st.stop()
+
+    record = rows[0]
+    exp = datetime.fromisoformat(str(record["expires_at"]).replace("Z", "+00:00"))
+    if datetime.now(timezone.utc) > exp:
+        st.warning("Bu QR kodunun 2 dakikalık süresi dolmuş. Bilgisayardan kodu yenileyin.")
+        st.stop()
+
+    if "sb_user" in st.session_state:
+        user = st.session_state["sb_user"]
+        st.info(f"Mobil cihazda **{user.email}** ile oturum açtınız.")
+        if st.button("✅ Bilgisayardaki Web Oturumunu Onayla", type="primary", use_container_width=True):
+            supabase.table("qr_sessions").update({
+                "status": "approved",
+                "user_email": str(user.email or ""),
+                "access_token": str(st.session_state.get("sb_access_token", "")),
+                "refresh_token": str(st.session_state.get("sb_refresh_token", "")),
+            }).eq("session_code", qr_code_id).execute()
+            st.success("Onaylandı! Bilgisayar ekranınız otomatik olarak açılacaktır.")
+        st.stop()
+    else:
+        st.info("Bilgisayar oturumunu onaylamak için önce telefonunuzdan giriş yapın:")
+
+@st.fragment(run_every="2s")
+def render_qr_panel(supabase: Client) -> None:
+    if "qr_code_id" not in st.session_state or "qr_expires_ts" not in st.session_state:
+        code_id = uuid.uuid4().hex
+        exp_dt = datetime.now(timezone.utc) + timedelta(minutes=2)
+        st.session_state["qr_code_id"] = code_id
+        st.session_state["qr_expires_ts"] = exp_dt.timestamp()
+        try:
+            supabase.table("qr_sessions").insert({
+                "session_code": code_id,
+                "status": "pending",
+                "expires_at": exp_dt.isoformat(),
+            }).execute()
+        except Exception:
+            pass
+
+    code_id = str(st.session_state["qr_code_id"])
+    remaining = int(float(st.session_state["qr_expires_ts"]) - time.time())
+
+    if remaining > 0:
+        try:
+            res = supabase.table("qr_sessions").select("*").eq("session_code", code_id).execute()
+            rows = cast(list[dict[str, Any]], res.data or [])
+            if rows and rows[0].get("status") == "approved":
+                rec = rows[0]
+                acc_tok = str(rec.get("access_token", ""))
+                ref_tok = str(rec.get("refresh_token", ""))
+                auth_res = supabase.auth.set_session(acc_tok, ref_tok)
+                st.session_state["sb_user"] = auth_res.user
+                st.session_state["sb_access_token"] = acc_tok
+                st.session_state["sb_refresh_token"] = ref_tok
+                log_user_login(supabase, auth_res.user, provider_override="qr_mobile")
+                st.rerun(scope="app")
+        except Exception:
+            pass
+
+    qr_target = f"{st.secrets['APP_URL'].rstrip('/')}/?qr_login={code_id}"
+    qr_b64 = generate_qr_b64(qr_target)
+
+    mins, secs = divmod(max(remaining, 0), 60)
+    timer_text = f"{mins}:{secs:02d}"
+    opacity_style = "opacity:0.25;filter:grayscale(100%);" if remaining <= 0 else ""
+
+    st.markdown(
+        '<div style="text-align:center;padding:0.2rem 0.5rem;">'
+        '<div style="font-size:1.15rem;font-weight:700;color:#0F172A;margin-bottom:0.65rem;">QR ile giriş yap</div>'
+        f'<div style="display:inline-block;border:1px solid #E2E8F0;border-radius:10px;padding:10px;background:#FFF;{opacity_style}">'
+        f'<img src="data:image/png;base64,{qr_b64}" width="160" height="160" alt="QR Code"></div>'
+        f'<div style="font-size:0.84rem;color:#475569;margin-top:0.55rem;">Kalan Zaman: <strong style="color:#0F172A;">{timer_text}</strong></div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    if st.button("🔄 Kodu Yenile", use_container_width=True, key="refresh_qr_btn"):
+        st.session_state.pop("qr_code_id", None)
+        st.session_state.pop("qr_expires_ts", None)
+        st.rerun()
+
+    st.markdown(
+        '<div style="text-align:center;font-size:0.8rem;color:#475569;margin-top:0.45rem;line-height:1.45;">'
+        'Telefonunuzun kamerasıyla QR kodu okutun ve mobil ekrandan <strong>Web Oturumunu Onayla</strong> butonuna basın.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+def render_login_page(supabase: Client, logo_b64: str = "", mobile_qr_id: str | None = None) -> None:
     st.markdown(
         '<style>'
         '.stApp{background-color:#F8FAFC;}'
@@ -72,7 +168,6 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
         'box-shadow:0 1px 2px rgba(15,23,42,.05);transition:all .18s ease;margin-top:0.35rem;}'
         '.google-social-btn:hover{border-color:#2563EB;background:#F8FAFC;box-shadow:0 2px 6px rgba(37,99,235,.12);}'
         'div[data-testid="stForm"] button[kind="primary"]{background-color:#155EEF!important;border-color:#155EEF!important;border-radius:6px!important;font-weight:700!important;}'
-        'div[data-testid="stForm"] button[kind="primary"]:hover{background-color:#0B46C4!important;}'
         '</style>',
         unsafe_allow_html=True,
     )
@@ -80,8 +175,7 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
     logo_html = (
         f'<img src="data:image/png;base64,{logo_b64}" alt="Logo" '
         f'style="width:58px;height:58px;border-radius:50%;object-fit:cover;flex-shrink:0;">'
-        if logo_b64
-        else ""
+        if logo_b64 else ""
     )
 
     st.markdown(
@@ -93,9 +187,10 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
         unsafe_allow_html=True,
     )
 
+    redirect_target = f"{st.secrets['APP_URL'].rstrip('/')}/?qr_login={mobile_qr_id}" if mobile_qr_id else st.secrets["APP_URL"]
     oauth_res = supabase.auth.sign_in_with_oauth({
         "provider": "google",
-        "options": {"redirect_to": st.secrets["APP_URL"]},
+        "options": {"redirect_to": redirect_target},
     })
     try:
         raw_store = getattr(supabase.auth._storage, "storage", {})
@@ -116,7 +211,7 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
             if auth_mode == "login":
                 st.markdown('<h3 style="text-align:center;margin:0 0 0.6rem 0;color:#0F172A;font-size:1.45rem;">Giriş yap</h3>', unsafe_allow_html=True)
                 with st.form("email_login_form", border=False):
-                    email = st.text_input("E-posta", placeholder="ornek@kurum.edu.tr")
+                    email = st.text_input("E-posta adresi", placeholder="ornek@kurum.edu.tr")
                     password = st.text_input("Şifre", type="password", placeholder="••••••••••••")
                     c_rem, c_fgt = st.columns([1.1, 1.0])
                     with c_rem:
@@ -128,13 +223,13 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
 
                     if forgot_clicked:
                         if not email.strip():
-                            st.warning("Şifre sıfırlama bağlantısı için önce E-posta kutusuna adresinizi yazın.")
+                            st.warning("Önce E-posta adresi kutusuna adresinizi yazın.")
                         else:
                             try:
                                 supabase.auth.reset_password_email(email.strip(), {"redirect_to": st.secrets["APP_URL"]})
                                 st.success("Şifre sıfırlama bağlantısı e-posta adresinize gönderildi.")
                             except Exception as err:
-                                st.error(f"Sıfırlama e-postası gönderilemedi: {err}")
+                                st.error(f"Hata: {err}")
 
                     if login_clicked:
                         try:
@@ -149,24 +244,24 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
                             st.error("E-posta veya şifre hatalı (ya da e-posta doğrulaması tamamlanmamış).")
 
                 st.markdown(
+                    '<div style="text-align:center;color:#94A3B8;font-size:0.75rem;font-weight:700;margin:0.45rem 0;">VEYA</div>'
                     f'<a class="google-social-btn" href="{oauth_res.url}" target="_self">'
                     '<span>🔵</span><span>Google ile giriş yap</span></a>',
                     unsafe_allow_html=True,
                 )
 
                 st.markdown(
-                    '<div style="text-align:center;font-weight:700;color:#1E293B;font-size:0.95rem;margin:1.1rem 0 0.5rem 0;">Henüz hesabın yok mu?</div>',
+                    '<div style="text-align:center;font-weight:700;color:#1E293B;font-size:0.95rem;margin:1rem 0 0.45rem 0;">Henüz hesabın yok mu?</div>',
                     unsafe_allow_html=True,
                 )
                 if st.button("Hesap aç", use_container_width=True, key="switch_to_signup"):
                     st.session_state["auth_mode"] = "signup"
                     st.rerun()
-
             else:
                 st.markdown('<h3 style="text-align:center;margin:0 0 0.6rem 0;color:#0F172A;font-size:1.45rem;">Hesap aç</h3>', unsafe_allow_html=True)
                 with st.form("email_signup_form", border=False):
                     new_name = st.text_input("Ad Soyad", placeholder="Dr. Ad Soyad")
-                    new_email = st.text_input("E-posta", placeholder="ornek@gmail.com")
+                    new_email = st.text_input("E-posta adresi", placeholder="ornek@gmail.com")
                     new_password = st.text_input("Şifre (En az 6 karakter)", type="password")
                     if st.form_submit_button("Hesap oluştur", type="primary", use_container_width=True):
                         if len(new_password) < 6:
@@ -189,10 +284,6 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
                             except Exception as err:
                                 st.error(f"Kayıt sırasında hata oluştu: {err}")
 
-                st.markdown(
-                    '<div style="text-align:center;font-weight:700;color:#1E293B;font-size:0.95rem;margin:1.1rem 0 0.5rem 0;">Zaten hesabın var mı?</div>',
-                    unsafe_allow_html=True,
-                )
                 if st.button("Giriş yap ekranına dön", use_container_width=True, key="switch_to_login"):
                     st.session_state["auth_mode"] = "login"
                     st.rerun()
@@ -201,37 +292,36 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
             st.markdown('<div style="border-left:1px solid #E2E8F0;height:390px;margin:0 auto;"></div>', unsafe_allow_html=True)
 
         with col_right:
-            qr_b64 = generate_qr_b64(st.secrets["APP_URL"])
-            st.markdown(
-                '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:390px;text-align:center;padding:0.5rem;">'
-                f'<div style="border:1px solid #E2E8F0;border-radius:10px;padding:12px;background:#FFF;box-shadow:0 2px 8px rgba(15,23,42,.05);">'
-                f'<img src="data:image/png;base64,{qr_b64}" width="165" height="165" alt="QR Code"></div>'
-                '<div style="font-size:1.25rem;font-weight:700;color:#0F172A;margin-top:1.1rem;">QR ile hızlı erişim</div>'
-                '<div style="font-size:0.86rem;color:#475569;margin-top:0.45rem;line-height:1.45;max-width:240px;">'
-                'Telefonunuzun kamerasıyla QR kodu tarayarak mobil cihazınızdan hemen giriş yapın.</div>'
-                '</div>',
-                unsafe_allow_html=True,
-            )
+            render_qr_panel(supabase)
 def require_login(logo_b64: str = ""):
     supabase = get_authed_supabase()
+    mobile_qr_id = str(st.query_params["qr_login"]) if "qr_login" in st.query_params else None
 
     if "code" in st.query_params and "sb_user" not in st.session_state:
         try:
             verifier = st.session_state.get("pkce_code_verifier") or get_verifier_store().get("latest", "")
-               
             params = {"auth_code": str(st.query_params["code"]), "code_verifier": str(verifier)}
             res = supabase.auth.exchange_code_for_session(params)  # type: ignore[arg-type]
-           
             st.session_state["sb_user"] = res.user
             if res.session:
                 st.session_state["sb_access_token"] = res.session.access_token
                 st.session_state["sb_refresh_token"] = res.session.refresh_token
             st.query_params.clear()
+            if mobile_qr_id:
+                st.query_params["qr_login"] = mobile_qr_id
             log_user_login(supabase, res.user)
             st.rerun()
         except Exception as err:
             st.query_params.clear()
             st.error(f"Google oturum doğrulaması başarısız oldu: {err}")
+
+    if mobile_qr_id:
+        if "sb_user" in st.session_state:
+            render_mobile_qr_approve(supabase, mobile_qr_id)
+        else:
+            render_mobile_qr_approve(supabase, mobile_qr_id)
+            render_login_page(supabase, logo_b64, mobile_qr_id=mobile_qr_id)
+            st.stop()
 
     if "sb_user" not in st.session_state:
         render_login_page(supabase, logo_b64)
