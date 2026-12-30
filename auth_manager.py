@@ -1,17 +1,19 @@
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
-
 from supabase import Client, ClientOptions, create_client
 
 TR_TZ = timezone(timedelta(hours=3))
+
+@st.cache_resource
+def get_verifier_store() -> dict:
+    return {}
 
 def get_authed_supabase() -> Client:
     client = create_client(
         st.secrets["SUPABASE_URL"],
         st.secrets["SUPABASE_KEY"],
-        options=ClientOptions(flow_type="implicit"),
+        options=ClientOptions(flow_type="pkce"),
     )
     access_token = st.session_state.get("sb_access_token")
     refresh_token = st.session_state.get("sb_refresh_token")
@@ -51,6 +53,11 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
         '.auth-hero{background:linear-gradient(135deg,#0F172A 0%,#1E3A8A 65%,#2563EB 100%);color:#FFF;'
         'padding:1.1rem 1.4rem;border-radius:12px;box-shadow:0 4px 14px rgba(30,58,138,.18);'
         'margin-bottom:1rem;display:flex;align-items:center;gap:14px;}'
+        '.google-btn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;'
+        'background:#FFFFFF;color:#0F172A!important;text-decoration:none!important;font-weight:700;'
+        'font-size:0.95rem;padding:0.75rem 1rem;border-radius:10px;border:1.5px solid #CBD5E1;'
+        'box-shadow:0 2px 6px rgba(15,23,42,.06);transition:all .2s ease;}'
+        '.google-btn:hover{border-color:#2563EB;background:#EFF6FF;box-shadow:0 4px 12px rgba(37,99,235,.15);}'
         '</style>',
         unsafe_allow_html=True,
     )
@@ -75,10 +82,22 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
         "provider": "google",
         "options": {"redirect_to": st.secrets["APP_URL"]},
     })
-    st.link_button(
-        "🔵 Google Hesabı ile Devam Et (Giriş Yap / Kayıt Ol)",
-        oauth_res.url,
-        use_container_width=True,
+
+    # PKCE code_verifier değerini hem oturumda hem sunucu önbelleğinde sakla
+    try:
+        raw_store = getattr(supabase.auth._storage, "storage", {})
+        for k, v in raw_store.items():
+            if "verifier" in k and v:
+                st.session_state["pkce_code_verifier"] = v
+                get_verifier_store()["latest"] = v
+                break
+    except Exception:
+        pass
+
+    st.markdown(
+        f'<a class="google-btn" href="{oauth_res.url}" target="_self">'
+        '<span>🔵</span><span>Google Hesabı ile Devam Et (Giriş Yap / Kayıt Ol)</span></a>',
+        unsafe_allow_html=True,
     )
 
     st.markdown(
@@ -132,27 +151,15 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
 def require_login(logo_b64: str = ""):
     supabase = get_authed_supabase()
 
-    # Google implicit dönüşünde adres çubuğundaki #access_token=... bilgisini ?access_token=... olarak aktar
-    components.html(
-        """
-        <script>
-        if (window.parent.location.hash && window.parent.location.hash.includes('access_token=')) {
-            const hashParams = window.parent.location.hash.substring(1);
-            window.parent.location.replace(window.parent.location.pathname + '?' + hashParams);
-        }
-        </script>
-        """,
-        height=0,
-    )
-
-    if "access_token" in st.query_params and "sb_user" not in st.session_state:
+    if "code" in st.query_params and "sb_user" not in st.session_state:
         try:
-            access_token = st.query_params["access_token"]
-            refresh_token = st.query_params.get("refresh_token", "")
-            res = supabase.auth.set_session(access_token, refresh_token)
+            verifier = st.session_state.get("pkce_code_verifier") or get_verifier_store().get("latest", "")
+            params = {"auth_code": st.query_params["code"], "code_verifier": verifier}
+            res = supabase.auth.exchange_code_for_session(params)
             st.session_state["sb_user"] = res.user
-            st.session_state["sb_access_token"] = access_token
-            st.session_state["sb_refresh_token"] = refresh_token
+            if res.session:
+                st.session_state["sb_access_token"] = res.session.access_token
+                st.session_state["sb_refresh_token"] = res.session.refresh_token
             st.query_params.clear()
             log_user_login(supabase, res.user)
             st.rerun()
