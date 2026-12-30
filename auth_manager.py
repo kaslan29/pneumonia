@@ -5,9 +5,17 @@ from supabase import Client, create_client
 
 TR_TZ = timezone(timedelta(hours=3))
 
-@st.cache_resource
-def get_supabase() -> Client:
-    return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+def get_authed_supabase() -> Client:
+    """Aktif kullanıcı oturumu varsa access_token ile yetkilendirilmiş Supabase istemcisi döndürür."""
+    client = create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+    access_token = st.session_state.get("sb_access_token")
+    refresh_token = st.session_state.get("sb_refresh_token")
+    if access_token and refresh_token:
+        try:
+            client.auth.set_session(access_token, refresh_token)
+        except Exception:
+            pass
+    return client
 
 def log_user_login(supabase: Client, user) -> None:
     """Her başarılı oturum açılışında Supabase login_logs tablosuna kayıt yazar."""
@@ -28,7 +36,7 @@ def log_user_login(supabase: Client, user) -> None:
         }).execute()
         st.session_state["logged_this_session"] = True
     except Exception as err:
-        print(f"[LOG UYARI] Giriş logu yazılamadı: {err}")
+        st.session_state["last_log_error"] = str(err)
 
 def render_login_page(supabase: Client, logo_b64: str = "") -> None:
     """Kurumsal medikal temaya uyumlu Google + E-posta giriş ve kayıt ekranı."""
@@ -85,6 +93,9 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
                 try:
                     res = supabase.auth.sign_in_with_password({"email": email.strip(), "password": password})
                     st.session_state["sb_user"] = res.user
+                    if res.session:
+                        st.session_state["sb_access_token"] = res.session.access_token
+                        st.session_state["sb_refresh_token"] = res.session.refresh_token
                     log_user_login(supabase, res.user)
                     st.rerun()
                 except Exception:
@@ -107,6 +118,8 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
                         })
                         if res.session:
                             st.session_state["sb_user"] = res.user
+                            st.session_state["sb_access_token"] = res.session.access_token
+                            st.session_state["sb_refresh_token"] = res.session.refresh_token
                             log_user_login(supabase, res.user)
                             st.rerun()
                         else:
@@ -116,12 +129,15 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
 
 def require_login(logo_b64: str = ""):
     """Oturum kontrolü yapar; giriş yoksa giriş sayfasını açar, varsa kullanıcı nesnesini döndürür."""
-    supabase = get_supabase()
+    supabase = get_authed_supabase()
 
     if "code" in st.query_params:
         try:
             res = supabase.auth.exchange_code_for_session({"auth_code": st.query_params["code"]})
             st.session_state["sb_user"] = res.user
+            if res.session:
+                st.session_state["sb_access_token"] = res.session.access_token
+                st.session_state["sb_refresh_token"] = res.session.refresh_token
             st.query_params.clear()
             log_user_login(supabase, res.user)
             st.rerun()
@@ -137,7 +153,7 @@ def require_login(logo_b64: str = ""):
 
 def render_user_toolbar(user) -> None:
     """Ana ekranın üstünde aktif kullanıcıyı, çıkış butonunu ve admin ise giriş loglarını gösterir."""
-    supabase = get_supabase()
+    supabase = get_authed_supabase()
     is_admin = user.email in st.secrets.get("ADMIN_EMAILS", [])
 
     if is_admin:
@@ -157,12 +173,12 @@ def render_user_toolbar(user) -> None:
 
     if is_admin and c_logs is not None:
         with c_logs:
-            show_logs = st.toggle("📊 Giriş Logları", value=False)
+            show_logs = st.toggle("📊 Giriş Logları", value=False, key="admin_logs_toggle")
     else:
         show_logs = False
 
     with c_out:
-        if st.button("Çıkış Yap", use_container_width=True):
+        if st.button("Çıkış Yap", use_container_width=True, key="logout_btn"):
             try:
                 supabase.auth.sign_out()
             except Exception:
@@ -173,21 +189,27 @@ def render_user_toolbar(user) -> None:
     if is_admin and show_logs:
         with st.container(border=True):
             st.markdown("#### 📋 Sistem Kullanıcı ve Giriş Log Kayıtları")
-            logs = supabase.table("login_logs").select("*").order("login_at", desc=True).limit(500).execute()
-            df_logs = pd.DataFrame(logs.data)
-            if df_logs.empty:
-                st.info("Henüz kaydedilmiş giriş logu bulunmuyor.")
-            else:
-                df_view = df_logs[["email", "full_name", "provider", "login_at"]].rename(columns={
-                    "email": "E-Posta",
-                    "full_name": "Ad Soyad",
-                    "provider": "Giriş Yöntemi",
-                    "login_at": "Giriş Zamanı (TR)",
-                })
-                st.dataframe(df_view, use_container_width=True, hide_index=True)
-                st.download_button(
-                    "📥 Log Kayıtlarını CSV Olarak İndir",
-                    df_view.to_csv(index=False).encode("utf-8-sig"),
-                    file_name="ktu_pneumonia_giris_loglari.csv",
-                    mime="text/csv",
-                )
+            if st.session_state.get("last_log_error"):
+                st.warning(f"Log yazma uyarısı: {st.session_state['last_log_error']}")
+            try:
+                logs = supabase.table("login_logs").select("*").order("login_at", desc=True).limit(500).execute()
+                df_logs = pd.DataFrame(logs.data)
+                if df_logs.empty:
+                    st.info("Henüz kaydedilmiş giriş logu bulunmuyor. Çıkış yapıp tekrar giriş yaparak test edebilirsiniz.")
+                else:
+                    df_logs["login_at"] = pd.to_datetime(df_logs["login_at"]).dt.tz_convert("Europe/Istanbul").dt.strftime("%d.%m.%Y %H:%M:%S")
+                    df_view = df_logs[["email", "full_name", "provider", "login_at"]].rename(columns={
+                        "email": "E-Posta",
+                        "full_name": "Ad Soyad",
+                        "provider": "Giriş Yöntemi",
+                        "login_at": "Giriş Zamanı (TR)",
+                    })
+                    st.dataframe(df_view, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        "📥 Log Kayıtlarını CSV Olarak İndir",
+                        df_view.to_csv(index=False).encode("utf-8-sig"),
+                        file_name="ktu_pneumonia_giris_loglari.csv",
+                        mime="text/csv",
+                    )
+            except Exception as err:
+                st.error(f"Log tablosu okunurken hata oluştu: {err}")
