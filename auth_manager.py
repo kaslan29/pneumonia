@@ -246,10 +246,13 @@ def render_login_page(supabase: Client, logo_b64: str = "", mobile_qr_id: str | 
                             st.error("E-posta veya şifre hatalı (ya da e-posta doğrulaması tamamlanmamış).")
 
                 st.markdown(
-                    '<div style="text-align:center;color:#94A3B8;font-size:0.75rem;font-weight:700;margin:0.45rem 0;">VEYA</div>'
-                    f'<a class="google-social-btn" href="{oauth_res.url}" target="_top">'
-                    '<span>🔵</span><span>Google ile giriş yap</span></a>',
+                    '<div style="text-align:center;color:#94A3B8;font-size:0.75rem;font-weight:700;margin:0.45rem 0;">VEYA</div>',
                     unsafe_allow_html=True,
+                )
+                st.link_button(
+                    "🔵 Google ile giriş yap",
+                    oauth_res.url,
+                    use_container_width=True,
                 )
 
                 st.markdown(
