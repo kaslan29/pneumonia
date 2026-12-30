@@ -153,6 +153,9 @@ def render_qr_panel(supabase: Client) -> None:
         '</div>',
         unsafe_allow_html=True,
     )
+
+
+
 def render_login_page(supabase: Client, logo_b64: str = "", mobile_qr_id: str | None = None) -> None:
     st.markdown(
         '<style>'
@@ -162,11 +165,6 @@ def render_login_page(supabase: Client, logo_b64: str = "", mobile_qr_id: str | 
         '.auth-hero{background:linear-gradient(135deg,#0F172A 0%,#1E3A8A 65%,#2563EB 100%);color:#FFF;'
         'padding:0.95rem 1.35rem;border-radius:12px;box-shadow:0 4px 14px rgba(30,58,138,.18);'
         'margin-bottom:1.1rem;display:flex;align-items:center;gap:14px;}'
-        '.google-social-btn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;'
-        'background:#FFFFFF;color:#1E293B!important;text-decoration:none!important;font-weight:600;'
-        'font-size:0.9rem;padding:0.62rem 1rem;border-radius:6px;border:1px solid #CBD5E1;'
-        'box-shadow:0 1px 2px rgba(15,23,42,.05);transition:all .18s ease;margin-top:0.35rem;}'
-        '.google-social-btn:hover{border-color:#2563EB;background:#F8FAFC;box-shadow:0 2px 6px rgba(37,99,235,.12);}'
         'div[data-testid="stForm"] button[kind="primary"]{background-color:#155EEF!important;border-color:#155EEF!important;border-radius:6px!important;font-weight:700!important;}'
         '</style>',
         unsafe_allow_html=True,
@@ -187,12 +185,12 @@ def render_login_page(supabase: Client, logo_b64: str = "", mobile_qr_id: str | 
         unsafe_allow_html=True,
     )
 
-    if mobile_qr_id:
-        st.session_state["pending_mobile_qr_id"] = mobile_qr_id
+    base_url = st.secrets["APP_URL"].rstrip("/")
+    redirect_target = f"{base_url}/?qr_login={mobile_qr_id}" if mobile_qr_id else base_url
 
     oauth_res = supabase.auth.sign_in_with_oauth({
         "provider": "google",
-        "options": {"redirect_to": st.secrets["APP_URL"].rstrip("/")},
+        "options": {"redirect_to": redirect_target},
     })
     try:
         raw_store = getattr(supabase.auth._storage, "storage", {})
@@ -228,7 +226,7 @@ def render_login_page(supabase: Client, logo_b64: str = "", mobile_qr_id: str | 
                             st.warning("Önce E-posta adresi kutusuna adresinizi yazın.")
                         else:
                             try:
-                                supabase.auth.reset_password_email(email.strip(), {"redirect_to": st.secrets["APP_URL"]})
+                                supabase.auth.reset_password_email(email.strip(), {"redirect_to": base_url})
                                 st.success("Şifre sıfırlama bağlantısı e-posta adresinize gönderildi.")
                             except Exception as err:
                                 st.error(f"Hata: {err}")
@@ -301,13 +299,9 @@ def render_login_page(supabase: Client, logo_b64: str = "", mobile_qr_id: str | 
 
 
 
-
 def require_login(logo_b64: str = ""):
     supabase = get_authed_supabase()
-    if "qr_login" in st.query_params:
-        st.session_state["pending_mobile_qr_id"] = str(st.query_params["qr_login"])
-
-    mobile_qr_id = st.session_state.get("pending_mobile_qr_id")
+    mobile_qr_id = str(st.query_params["qr_login"]) if "qr_login" in st.query_params else None
 
     if "code" in st.query_params and "sb_user" not in st.session_state:
         try:
@@ -319,6 +313,8 @@ def require_login(logo_b64: str = ""):
                 st.session_state["sb_access_token"] = res.session.access_token
                 st.session_state["sb_refresh_token"] = res.session.refresh_token
             st.query_params.clear()
+            if mobile_qr_id:
+                st.query_params["qr_login"] = mobile_qr_id
             log_user_login(supabase, res.user)
             st.rerun()
         except Exception as err:
@@ -327,9 +323,21 @@ def require_login(logo_b64: str = ""):
 
     if mobile_qr_id:
         if "sb_user" in st.session_state:
-            render_mobile_qr_approve(supabase, mobile_qr_id)
+            # Telefonda giriş yapıldıysa bilgisayardaki QR oturumunu otomatik onayla!
+            user = st.session_state["sb_user"]
+            try:
+                supabase.table("qr_sessions").update({
+                    "status": "approved",
+                    "user_email": str(user.email or ""),
+                    "access_token": str(st.session_state.get("sb_access_token", "")),
+                    "refresh_token": str(st.session_state.get("sb_refresh_token", "")),
+                }).eq("session_code", mobile_qr_id).execute()
+                st.success("✅ Bilgisayardaki web oturumunuz otomatik olarak onaylandı! Bilgisayar ekranına bakabilirsiniz.")
+                st.stop()
+            except Exception as err:
+                st.error(f"QR onay hatası: {err}")
+                st.stop()
         else:
-            render_mobile_qr_approve(supabase, mobile_qr_id)
             render_login_page(supabase, logo_b64, mobile_qr_id=mobile_qr_id)
             st.stop()
 
@@ -338,6 +346,7 @@ def require_login(logo_b64: str = ""):
         st.stop()
 
     return st.session_state["sb_user"]
+
 
 def render_user_toolbar(user) -> None:
     st.markdown(
