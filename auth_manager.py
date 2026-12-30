@@ -153,7 +153,6 @@ def render_qr_panel(supabase: Client) -> None:
         '</div>',
         unsafe_allow_html=True,
     )
-
 def render_login_page(supabase: Client, logo_b64: str = "", mobile_qr_id: str | None = None) -> None:
     st.markdown(
         '<style>'
@@ -332,3 +331,71 @@ def require_login(logo_b64: str = ""):
         st.stop()
 
     return st.session_state["sb_user"]
+
+def render_user_toolbar(user) -> None:
+    st.markdown(
+        '<style>'
+        'header[data-testid="stHeader"],div[data-testid="stToolbar"],.stAppDeployButton{display:none!important;}'
+        '</style>',
+        unsafe_allow_html=True,
+    )
+    supabase = get_authed_supabase()
+    is_admin = user.email in st.secrets.get("ADMIN_EMAILS", [])
+
+    if is_admin:
+        c_info, c_logs, c_out = st.columns([3.4, 1.1, 0.8], gap="small")
+    else:
+        c_info, c_out = st.columns([4.5, 0.8], gap="small")
+        c_logs = None
+
+    with c_info:
+        role_badge = " | Yönetici" if is_admin else ""
+        st.markdown(
+            f'<div style="background:#EFF6FF;border:1px solid #BFDBFE;border-radius:8px;padding:6px 12px;'
+            f'font-size:0.78rem;color:#1E3A8A;font-weight:600;">'
+            f'👤 Aktif Kullanıcı: <strong>{user.email}</strong>{role_badge}</div>',
+            unsafe_allow_html=True,
+        )
+
+    if is_admin and c_logs is not None:
+        with c_logs:
+            show_logs = st.toggle("📊 Giriş Logları", value=False, key="admin_logs_toggle")
+    else:
+        show_logs = False
+
+    with c_out:
+        if st.button("Çıkış Yap", use_container_width=True, key="logout_btn"):
+            try:
+                supabase.auth.sign_out()
+            except Exception:
+                pass
+            st.session_state.clear()
+            st.rerun()
+
+    if is_admin and show_logs:
+        with st.container(border=True):
+            st.markdown("#### 📋 Sistem Kullanıcı ve Giriş Log Kayıtları")
+            if st.session_state.get("last_log_error"):
+                st.warning(f"Log yazma uyarısı: {st.session_state['last_log_error']}")
+            try:
+                logs = supabase.table("login_logs").select("*").order("login_at", desc=True).limit(500).execute()
+                df_logs = pd.DataFrame(logs.data)
+                if df_logs.empty:
+                    st.info("Henüz kaydedilmiş giriş logu bulunmuyor.")
+                else:
+                    df_logs["login_at"] = pd.to_datetime(df_logs["login_at"]).dt.tz_convert("Europe/Istanbul").dt.strftime("%d.%m.%Y %H:%M:%S")
+                    df_view = df_logs[["email", "full_name", "provider", "login_at"]].rename(columns={
+                        "email": "E-Posta",
+                        "full_name": "Ad Soyad",
+                        "provider": "Giriş Yöntemi",
+                        "login_at": "Giriş Zamanı (TR)",
+                    })
+                    st.dataframe(df_view, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        "📥 Log Kayıtlarını CSV Olarak İndir",
+                        df_view.to_csv(index=False).encode("utf-8-sig"),
+                        file_name="ktu_pneumonia_giris_loglari.csv",
+                        mime="text/csv",
+                    )
+            except Exception as err:
+                st.error(f"Log tablosu okunurken hata oluştu: {err}")
