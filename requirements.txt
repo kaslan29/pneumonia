@@ -10,3 +10,4 @@ joblib
 psycopg2-binary
 supabase>=2.10.0
 pandas>=2.2.0
+qrcode[pil]>=7.4.2
