@@ -395,23 +395,55 @@ def render_user_toolbar(user) -> None:
                 st.warning(f"Log yazma uyarısı: {st.session_state['last_log_error']}")
             try:
                 logs = supabase.table("login_logs").select("*").order("login_at", desc=True).limit(500).execute()
-                df_logs = pd.DataFrame(logs.data)
-                if df_logs.empty:
+                rows = cast(list[dict[str, Any]], logs.data or [])
+                if not rows:
                     st.info("Henüz kaydedilmiş giriş logu bulunmuyor.")
                 else:
-                    df_logs["login_at"] = pd.to_datetime(df_logs["login_at"]).dt.tz_convert("Europe/Istanbul").dt.strftime("%d.%m.%Y %H:%M:%S")
-                    df_view = df_logs[["email", "full_name", "provider", "login_at"]].rename(columns={
+                    df_logs = pd.DataFrame(rows)
+                    df_logs["login_at"] = (
+                        pd.to_datetime(df_logs["login_at"])
+                        .dt.tz_convert("Europe/Istanbul")
+                        .dt.strftime("%d.%m.%Y %H:%M:%S")
+                    )
+                    df_view = df_logs[["id", "email", "full_name", "provider", "login_at"]].rename(columns={
+                        "id": "Kayıt No",
                         "email": "E-Posta",
                         "full_name": "Ad Soyad",
                         "provider": "Giriş Yöntemi",
                         "login_at": "Giriş Zamanı (TR)",
                     })
                     st.dataframe(df_view, use_container_width=True, hide_index=True)
-                    st.download_button(
-                        "📥 Log Kayıtlarını CSV Olarak İndir",
-                        df_view.to_csv(index=False).encode("utf-8-sig"),
-                        file_name="ktu_pneumonia_giris_loglari.csv",
-                        mime="text/csv",
-                    )
+
+                    col_dl, col_sel, col_del_sel = st.columns([1.2, 1.8, 1.0], gap="small")
+                    with col_dl:
+                        st.download_button(
+                            "📥 CSV İndir",
+                            df_view.to_csv(index=False).encode("utf-8-sig"),
+                            file_name="ktu_pneumonia_giris_loglari.csv",
+                            mime="text/csv",
+                            use_container_width=True,
+                        )
+                    with col_sel:
+                        selected_ids = st.multiselect(
+                            "Silinecek Kayıt No seçin",
+                            options=df_view["Kayıt No"].tolist(),
+                            placeholder="Tekil silmek için Kayıt No seçiniz...",
+                            label_visibility="collapsed",
+                        )
+                    with col_del_sel:
+                        if st.button("🗑️ Seçilenleri Sil", disabled=(len(selected_ids) == 0), use_container_width=True):
+                            supabase.table("login_logs").delete().in_("id", selected_ids).execute()
+                            st.success(f"{len(selected_ids)} adet log kaydı silindi.")
+                            st.rerun()
+
+                    with st.expander("⚠️ Toplu Log Temizleme (Test Verilerini Sıfırla)"):
+                        confirm_all = st.checkbox(
+                            "Tüm giriş log kayıtlarının kalıcı olarak silineceğini onaylıyorum.",
+                            key="confirm_delete_all_logs",
+                        )
+                        if st.button("Tüm Logları Kalıcı Olarak Sil", type="primary", disabled=not confirm_all):
+                            supabase.table("login_logs").delete().neq("id", 0).execute()
+                            st.success("Tüm log kayıtları temizlendi.")
+                            st.rerun()
             except Exception as err:
-                st.error(f"Log tablosu okunurken hata oluştu: {err}")
+                st.error(f"Log tablosu işlenirken hata oluştu: {err}")
