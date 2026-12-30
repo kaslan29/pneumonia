@@ -24,6 +24,8 @@ from sklearn.preprocessing import StandardScaler  # noqa: E402
 from config import BASE_DIR, IMG_SIZE, MODELS_DIR # config.py'deki BASE_DIR üzerinden \sunum\logo.png dosyasını okur
 
 from auth_manager import render_user_toolbar, require_login
+from auth_manager import render_comments_section, render_user_toolbar, require_login
+
 
 
 THRESHOLD = 0.50  # İkili sınıflandırma için doğal ve sabit karar sınırı
@@ -538,12 +540,13 @@ def main() -> None:
                     render_right_panel(result)
 
 
+    render_comments_section(current_user)
 
     st.markdown(
         '<div class="footer-note">'
         '<strong>Akademik Prototip Bildirimi:</strong> Bu uygulama üniversite seminer çalışması kapsamında geliştirilmiş deneysel bir ön değerlendirme prototipidir. '
         'Üretilen çıktılar yalnızca fikir verme amaçlı olup tıbbi tanı veya klinik karar niteliği taşımamaktadır; değerlendirmeler uzman hekim tarafından yapılmalıdır.'
-        '</div>',
+        '</div>',        
         unsafe_allow_html=True,
     )
 

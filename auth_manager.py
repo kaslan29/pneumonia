@@ -447,3 +447,86 @@ def render_user_toolbar(user) -> None:
                             st.rerun()
             except Exception as err:
                 st.error(f"Log tablosu işlenirken hata oluştu: {err}")
+
+def render_comments_section(user: Any) -> None:
+    """Ana sayfanın altında kullanıcıların yorum/puan bırakabildiği ve okuyabildiği paneli gösterir."""
+    supabase = get_authed_supabase()
+    is_admin = user.email in st.secrets.get("ADMIN_EMAILS", [])
+    meta: dict[str, Any] = user.user_metadata or {}
+    email_str = str(user.email or "")
+    default_name = str(meta.get("full_name") or meta.get("name") or email_str.split("@")[0])
+
+    with st.expander("💬 Kullanıcı Yorumları ve Sistem Değerlendirmeleri", expanded=False):
+        c_form, c_list = st.columns([1.0, 1.35], gap="large")
+
+        with c_form:
+            st.markdown("##### ✍️ Görüş veya Değerlendirme Yazın")
+            with st.form("user_comment_form", clear_on_submit=True):
+                display_name = st.text_input("Görünen Adınız / Unvanınız", value=default_name)
+                rating = st.select_slider(
+                    "Sistem Değerlendirme Puanı",
+                    options=[1, 2, 3, 4, 5],
+                    value=5,
+                    format_func=lambda x: "⭐" * x,
+                )
+                comment_body = st.text_area(
+                    "Yorumunuz",
+                    placeholder="Arayüz kullanımı, Grad-CAM görselleştirmesi veya analiz hızı hakkındaki görüşlerinizi paylaşabilirsiniz...",
+                    height=110,
+                )
+                submitted = st.form_submit_button("Yorumu Gönder", type="primary", use_container_width=True)
+
+                if submitted:
+                    if len(comment_body.strip()) < 3:
+                        st.warning("Lütfen en az 3 karakterlik bir yorum yazınız.")
+                    else:
+                        try:
+                            supabase.table("user_comments").insert({
+                                "user_id": str(user.id),
+                                "email": email_str,
+                                "full_name": display_name.strip() or default_name,
+                                "rating": int(rating),
+                                "comment_text": comment_body.strip(),
+                                "created_at": datetime.now(TR_TZ).isoformat(),
+                            }).execute()
+                            st.success("Değerli yorumunuz kaydedildi!")
+                            st.rerun()
+                        except Exception as err:
+                            st.error(f"Yorum kaydedilirken hata oluştu: {err}")
+
+        with c_list:
+            st.markdown("##### 📋 Paylaşılan Yorumlar")
+            try:
+                res = supabase.table("user_comments").select("*").order("created_at", desc=True).limit(100).execute()
+                comments = cast(list[dict[str, Any]], res.data or [])
+                if not comments:
+                    st.info("Henüz yorum yapılmamış. İlk değerlendirmeyi siz yazabilirsiniz!")
+                else:
+                    for item in comments:
+                        c_id = item.get("id")
+                        author = str(item.get("full_name") or "Kullanıcı")
+                        c_email = str(item.get("email") or "")
+                        stars = "⭐" * int(item.get("rating") or 5)
+                        text = str(item.get("comment_text") or "")
+                        dt_str = (
+                            pd.to_datetime(item["created_at"])
+                            .tz_convert("Europe/Istanbul")
+                            .strftime("%d.%m.%Y %H:%M")
+                        )
+
+                        with st.container(border=True):
+                            h_col, d_col = st.columns([4.2, 0.8])
+                            with h_col:
+                                st.markdown(
+                                    f"**{author}** &nbsp; {stars} &nbsp; "
+                                    f"<span style='color:#64748B;font-size:0.75rem;'>({dt_str})</span>",
+                                    unsafe_allow_html=True,
+                                )
+                                st.write(text)
+                            with d_col:
+                                if is_admin or c_email == email_str:
+                                    if st.button("🗑️", key=f"del_comment_{c_id}", help="Yorumu Sil"):
+                                        supabase.table("user_comments").delete().eq("id", c_id).execute()
+                                        st.rerun()
+            except Exception as err:
+                st.error(f"Yorumlar yüklenirken hata oluştu: {err}")
