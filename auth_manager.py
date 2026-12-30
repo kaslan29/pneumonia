@@ -1,16 +1,17 @@
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
+
 from supabase import Client, ClientOptions, create_client
 
 TR_TZ = timezone(timedelta(hours=3))
 
 def get_authed_supabase() -> Client:
-    """Aktif kullanıcı oturumu varsa access_token ile yetkilendirilmiş Supabase istemcisi döndürür."""
     client = create_client(
         st.secrets["SUPABASE_URL"],
         st.secrets["SUPABASE_KEY"],
-        options=ClientOptions(flow_type="pkce"),
+        options=ClientOptions(flow_type="implicit"),
     )
     access_token = st.session_state.get("sb_access_token")
     refresh_token = st.session_state.get("sb_refresh_token")
@@ -22,7 +23,6 @@ def get_authed_supabase() -> Client:
     return client
 
 def log_user_login(supabase: Client, user) -> None:
-    """Her başarılı oturum açılışında Supabase login_logs tablosuna kayıt yazar."""
     if st.session_state.get("logged_this_session"):
         return
     meta = user.user_metadata or {}
@@ -43,7 +43,6 @@ def log_user_login(supabase: Client, user) -> None:
         st.session_state["last_log_error"] = str(err)
 
 def render_login_page(supabase: Client, logo_b64: str = "") -> None:
-    """Kurumsal medikal temaya uyumlu Google + E-posta giriş ve kayıt ekranı."""
     st.markdown(
         '<style>'
         '.stApp{background-color:#F8FAFC;}'
@@ -76,15 +75,6 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
         "provider": "google",
         "options": {"redirect_to": st.secrets["APP_URL"]},
     })
-    try:
-        storage = supabase.auth._storage
-        verifier_key = f"{supabase.auth._storage_key}-code-verifier"
-        verifier = storage.get_item(verifier_key)
-        if verifier:
-            st.session_state["pkce_code_verifier"] = verifier
-    except Exception:
-        pass
-
     st.link_button(
         "🔵 Google Hesabı ile Devam Et (Giriş Yap / Kayıt Ol)",
         oauth_res.url,
@@ -140,19 +130,29 @@ def render_login_page(supabase: Client, logo_b64: str = "") -> None:
                     except Exception as err:
                         st.error(f"Kayıt sırasında hata oluştu: {err}")
 def require_login(logo_b64: str = ""):
-    """Oturum kontrolü yapar; giriş yoksa giriş sayfasını açar, varsa kullanıcı nesnesini döndürür."""
     supabase = get_authed_supabase()
 
-    if "code" in st.query_params:
+    # Google implicit dönüşünde adres çubuğundaki #access_token=... bilgisini ?access_token=... olarak aktar
+    components.html(
+        """
+        <script>
+        if (window.parent.location.hash && window.parent.location.hash.includes('access_token=')) {
+            const hashParams = window.parent.location.hash.substring(1);
+            window.parent.location.replace(window.parent.location.pathname + '?' + hashParams);
+        }
+        </script>
+        """,
+        height=0,
+    )
+
+    if "access_token" in st.query_params and "sb_user" not in st.session_state:
         try:
-            params = {"auth_code": st.query_params["code"]}
-            if st.session_state.get("pkce_code_verifier"):
-                params["code_verifier"] = st.session_state["pkce_code_verifier"]
-            res = supabase.auth.exchange_code_for_session(params)
+            access_token = st.query_params["access_token"]
+            refresh_token = st.query_params.get("refresh_token", "")
+            res = supabase.auth.set_session(access_token, refresh_token)
             st.session_state["sb_user"] = res.user
-            if res.session:
-                st.session_state["sb_access_token"] = res.session.access_token
-                st.session_state["sb_refresh_token"] = res.session.refresh_token
+            st.session_state["sb_access_token"] = access_token
+            st.session_state["sb_refresh_token"] = refresh_token
             st.query_params.clear()
             log_user_login(supabase, res.user)
             st.rerun()
@@ -167,7 +167,6 @@ def require_login(logo_b64: str = ""):
     return st.session_state["sb_user"]
 
 def render_user_toolbar(user) -> None:
-    """Ana ekranın üstünde aktif kullanıcıyı, çıkış butonunu ve admin ise giriş loglarını gösterir."""
     supabase = get_authed_supabase()
     is_admin = user.email in st.secrets.get("ADMIN_EMAILS", [])
 
