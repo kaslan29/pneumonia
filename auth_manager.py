@@ -247,7 +247,7 @@ def render_login_page(supabase: Client, logo_b64: str = "", mobile_qr_id: str | 
 
                 st.markdown(
                     '<div style="text-align:center;color:#94A3B8;font-size:0.75rem;font-weight:700;margin:0.45rem 0;">VEYA</div>'
-                    f'<a class="google-social-btn" href="{oauth_res.url}" target="_self">'
+                    f'<a class="google-social-btn" href="{oauth_res.url}" target="_top">'
                     '<span>🔵</span><span>Google ile giriş yap</span></a>',
                     unsafe_allow_html=True,
                 )
@@ -295,6 +295,10 @@ def render_login_page(supabase: Client, logo_b64: str = "", mobile_qr_id: str | 
 
         with col_right:
             render_qr_panel(supabase)
+
+
+
+
 def require_login(logo_b64: str = ""):
     supabase = get_authed_supabase()
     if "qr_login" in st.query_params:
